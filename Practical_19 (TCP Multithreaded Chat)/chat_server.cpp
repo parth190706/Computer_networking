@@ -1,144 +1,137 @@
+#include <iostream>
+#include <vector>
+#include <string>
+#include <thread>
+#include <mutex>
 #include <winsock2.h>
-#include <stdio.h>
-#include <string.h>
+using namespace std;
 
-#define MAXC 10
-#define LEN 100
+vector<SOCKET> clients;
+mutex m;
 
-SOCKET clients[MAXC];
-int active[MAXC];
-CRITICAL_SECTION lockObj;
+bool sendAll(SOCKET s, string message) {
+    int total = 0;
+    int length = message.length();
 
-int readExact(SOCKET s, char *buf, int len) {
-    int got = 0;
-    while (got < len) {
-        int r = recv(s, buf + got, len - got, 0);
-        if (r <= 0) {
-            return 0;
+    while (total < length) {
+        int bytes = send(s, message.c_str() + total, length - total, 0);
+
+        if (bytes <= 0) {
+            return false;
         }
-        got = got + r;
+
+        total += bytes;
     }
-    return 1;
+
+    return true;
 }
 
-void removeNewline(char *text) {
-    text[strcspn(text, "\r\n")] = '\0';
-}
+void broadcast(string message) {
+    lock_guard<mutex> lock(m);
 
-void broadcast(char *msg, int skip) {
-    EnterCriticalSection(&lockObj);
-    for (int i = 0; i < MAXC; i++) {
-        if (active[i] == 1 && i != skip) {
-            send(clients[i], msg, LEN, 0);
-        }
+    for (int i = 0; i < clients.size(); i++) {
+        sendAll(clients[i], message);
     }
-    LeaveCriticalSection(&lockObj);
 }
 
-DWORD WINAPI clientThread(LPVOID param) {
-    int idx = (int)(size_t)param;
-    SOCKET c = clients[idx];
-    char name[LEN];
-    char msg[LEN];
-    char out[LEN];
+void removeClient(SOCKET client) {
+    {
+        lock_guard<mutex> lock(m);
 
-    if (readExact(c, name, LEN)) {
-        name[LEN - 1] = '\0';
-        name[20] = '\0';
-
-        memset(out, 0, LEN);
-        sprintf(out, "%s joined the chat", name);
-        printf("%s\n", out);
-        broadcast(out, idx);
-
-        while (readExact(c, msg, LEN)) {
-            msg[LEN - 1] = '\0';
-            if (strcmp(msg, "bye") == 0) {
+        for (int i = 0; i < clients.size(); i++) {
+            if (clients[i] == client) {
+                clients.erase(clients.begin() + i);
                 break;
             }
-            memset(out, 0, LEN);
-            sprintf(out, "%s: %s", name, msg);
-            printf("%s\n", out);
-            broadcast(out, idx);
         }
-
-        memset(out, 0, LEN);
-        sprintf(out, "%s left the chat", name);
-        printf("%s\n", out);
-        broadcast(out, idx);
     }
 
-    EnterCriticalSection(&lockObj);
-    closesocket(c);
-    active[idx] = 0;
-    LeaveCriticalSection(&lockObj);
-    return 0;
+    closesocket(client);
+    cout << "A client disconnected." << endl;
+    broadcast("A client left the chat.\n");
 }
 
-DWORD WINAPI serverTyping(LPVOID param) {
-    char text[80];
-    char out[LEN];
-    while (fgets(text, 80, stdin) != NULL) {
-        removeNewline(text);
-        if (strlen(text) == 0) {
-            continue;
+void handleClient(SOCKET client) {
+    char buffer[1024];
+    string pending;
+
+    while (true) {
+        int bytes = recv(client, buffer, sizeof(buffer), 0);
+
+        if (bytes <= 0) {
+            break;
         }
-        memset(out, 0, LEN);
-        sprintf(out, "Server: %s", text);
-        broadcast(out, -1);
+
+        pending.append(buffer, bytes);
+
+        size_t pos;
+
+        while ((pos = pending.find('\n')) != string::npos) {
+            string message = pending.substr(0, pos);
+            pending.erase(0, pos + 1);
+
+            if (message == "exit") {
+                removeClient(client);
+                return;
+            }
+
+            cout << "Client: " << message << endl;
+            broadcast("Client: " + message + "\n");
+        }
     }
-    return 0;
+
+    removeClient(client);
 }
 
 int main() {
     WSADATA wsa;
     WSAStartup(MAKEWORD(2, 2), &wsa);
-    InitializeCriticalSection(&lockObj);
 
-    for (int i = 0; i < MAXC; i++) {
-        active[i] = 0;
+    SOCKET serverSocket = socket(AF_INET, SOCK_STREAM, 0);
+
+    sockaddr_in server;
+    server.sin_family = AF_INET;
+    server.sin_port = htons(8080);
+    server.sin_addr.s_addr = INADDR_ANY;
+
+    if (bind(serverSocket, (sockaddr*)&server, sizeof(server)) == SOCKET_ERROR) {
+        cout << "Bind failed." << endl;
+        closesocket(serverSocket);
+        WSACleanup();
+        return 0;
     }
 
-    SOCKET s = socket(AF_INET, SOCK_STREAM, 0);
-    struct sockaddr_in addr;
-    memset(&addr, 0, sizeof(addr));
-    addr.sin_family = AF_INET;
-    addr.sin_port = htons(5000);
-    addr.sin_addr.s_addr = INADDR_ANY;
+    if (listen(serverSocket, 5) == SOCKET_ERROR) {
+        cout << "Listen failed." << endl;
+        closesocket(serverSocket);
+        WSACleanup();
+        return 0;
+    }
 
-    bind(s, (struct sockaddr *)&addr, sizeof(addr));
-    listen(s, 5);
-    printf("Chat server running on port 5000.\n");
-    printf("Type a message and press Enter to send it to all clients. Press Ctrl+C to stop.\n\n");
+    cout << "TCP Chat Server Started..." << endl;
+    cout << "Waiting for clients..." << endl;
 
-    CloseHandle(CreateThread(NULL, 0, serverTyping, NULL, 0, NULL));
+    while (true) {
+        SOCKET client = accept(serverSocket, NULL, NULL);
 
-    while (1) {
-        SOCKET c = accept(s, NULL, NULL);
-        if (c == INVALID_SOCKET) {
+        if (client == INVALID_SOCKET) {
             continue;
         }
 
-        int slot = -1;
-        EnterCriticalSection(&lockObj);
-        for (int i = 0; i < MAXC; i++) {
-            if (active[i] == 0) {
-                slot = i;
-                clients[i] = c;
-                active[i] = 1;
-                break;
-            }
+        {
+            lock_guard<mutex> lock(m);
+            clients.push_back(client);
         }
-        LeaveCriticalSection(&lockObj);
 
-        if (slot == -1) {
-            printf("Chat is full. A client was refused.\n");
-            closesocket(c);
-        } else {
-            CloseHandle(CreateThread(NULL, 0, clientThread, (LPVOID)(size_t)slot, 0, NULL));
-        }
+        cout << "A new client connected." << endl;
+        broadcast("A new client joined the chat.\n");
+
+        thread t(handleClient, client);
+        t.detach();
     }
 
+    closesocket(serverSocket);
     WSACleanup();
+
     return 0;
 }
