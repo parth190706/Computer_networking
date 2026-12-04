@@ -1,85 +1,96 @@
+#include <iostream>
+#include <string>
+#include <thread>
+#include <atomic>
 #include <winsock2.h>
-#include <stdio.h>
-#include <string.h>
+using namespace std;
 
-#define LEN 100
+atomic<bool> running(true);
+SOCKET clientSocket;
+sockaddr_in server;
 
-SOCKET s;
-int quitting = 0;
+void receiveMessages() {
+    char buffer[1024];
 
-void removeNewline(char *text) {
-    text[strcspn(text, "\r\n")] = '\0';
-}
+    while (running) {
+        sockaddr_in from;
+        int fromLength = sizeof(from);
 
-DWORD WINAPI receiver(LPVOID param) {
-    char msg[LEN];
-    while (quitting == 0) {
-        memset(msg, 0, LEN);
-        int r = recvfrom(s, msg, LEN, 0, NULL, NULL);
-        if (r <= 0) {
-            Sleep(100);
-            continue;
+        int bytes = recvfrom(clientSocket, buffer, sizeof(buffer), 0,
+                             (sockaddr*)&from, &fromLength);
+
+        if (bytes > 0) {
+            cout << "\n" << string(buffer, bytes) << endl;
+            cout << "Enter message: ";
         }
-        msg[LEN - 1] = '\0';
-        printf("\n%s\n", msg);
+        else if (!running) {
+            break;
+        }
     }
-    return 0;
 }
 
 int main() {
     WSADATA wsa;
     WSAStartup(MAKEWORD(2, 2), &wsa);
 
-    char ip[50];
-    char name[21];
-    printf("Enter server IP (127.0.0.1 for same PC): ");
-    fgets(ip, 50, stdin);
-    removeNewline(ip);
-    printf("Enter your name: ");
-    fgets(name, 21, stdin);
-    removeNewline(name);
+    clientSocket = socket(AF_INET, SOCK_DGRAM, 0);
 
-    s = socket(AF_INET, SOCK_DGRAM, 0);
-    struct sockaddr_in addr;
-    memset(&addr, 0, sizeof(addr));
-    addr.sin_family = AF_INET;
-    addr.sin_port = htons(5000);
-    addr.sin_addr.s_addr = inet_addr(ip);
+    DWORD timeout = 500;
+    setsockopt(clientSocket, SOL_SOCKET, SO_RCVTIMEO,
+               (char*)&timeout, sizeof(timeout));
 
-    char msg[LEN];
-    memset(msg, 0, LEN);
-    msg[0] = 'J';
-    strcpy(msg + 1, name);
-    sendto(s, msg, LEN, 0, (struct sockaddr *)&addr, sizeof(addr));
+    server.sin_family = AF_INET;
+    server.sin_port = htons(8080);
 
-    CloseHandle(CreateThread(NULL, 0, receiver, NULL, 0, NULL));
-    printf("Joined. Type your messages and press Enter. Type bye to leave.\n\n");
+    string ip;
+    string name;
 
-    char text[70];
-    while (1) {
-        printf("You: ");
-        if (fgets(text, 70, stdin) == NULL) {
+    cout << "Enter server IP: ";
+    cin >> ip;
+
+    cout << "Enter your name: ";
+    cin >> name;
+    cin.ignore();
+
+    server.sin_addr.s_addr = inet_addr(ip.c_str());
+
+    string joinMessage = "JOIN|" + name;
+
+    sendto(clientSocket, joinMessage.c_str(), joinMessage.length(), 0,
+           (sockaddr*)&server, sizeof(server));
+
+    cout << "Connected to UDP chat server." << endl;
+    cout << "Type /exit to leave the chat." << endl;
+
+    thread receiver(receiveMessages);
+
+    string message;
+
+    while (running) {
+        cout << "Enter message: ";
+        getline(cin, message);
+
+        if (message == "/exit") {
+            string exitMessage = "EXIT|" + name;
+
+            sendto(clientSocket, exitMessage.c_str(), exitMessage.length(), 0,
+                   (sockaddr*)&server, sizeof(server));
+
+            running = false;
             break;
         }
-        removeNewline(text);
-        if (strlen(text) == 0) {
-            continue;
-        }
 
-        memset(msg, 0, LEN);
-        if (strcmp(text, "bye") == 0) {
-            msg[0] = 'L';
-            sendto(s, msg, LEN, 0, (struct sockaddr *)&addr, sizeof(addr));
-            break;
+        if (!message.empty()) {
+            string chatMessage = "MSG|" + name + ": " + message;
+
+            sendto(clientSocket, chatMessage.c_str(), chatMessage.length(), 0,
+                   (sockaddr*)&server, sizeof(server));
         }
-        msg[0] = 'M';
-        strcpy(msg + 1, text);
-        sendto(s, msg, LEN, 0, (struct sockaddr *)&addr, sizeof(addr));
     }
 
-    quitting = 1;
-    closesocket(s);
+    receiver.join();
+    closesocket(clientSocket);
     WSACleanup();
-    printf("You left the chat.\n");
+
     return 0;
 }

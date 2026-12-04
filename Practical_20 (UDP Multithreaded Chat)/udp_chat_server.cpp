@@ -1,148 +1,149 @@
+#include <iostream>
+#include <vector>
+#include <string>
+#include <thread>
+#include <mutex>
+#include <atomic>
 #include <winsock2.h>
-#include <stdio.h>
-#include <string.h>
+using namespace std;
 
-#define MAXC 10
-#define LEN 100
+struct Client {
+    sockaddr_in address;
+    string name;
+};
 
-SOCKET s;
-struct sockaddr_in clientAddr[MAXC];
-char clientName[MAXC][21];
-int active[MAXC];
-CRITICAL_SECTION lockObj;
+vector<Client> clients;
+mutex m;
+atomic<bool> running(true);
+SOCKET serverSocket;
 
-void removeNewline(char *text) {
-    text[strcspn(text, "\r\n")] = '\0';
+bool sameClient(sockaddr_in a, sockaddr_in b) {
+    return a.sin_addr.s_addr == b.sin_addr.s_addr &&
+           a.sin_port == b.sin_port;
 }
 
-void broadcast(char *msg, int skip) {
-    EnterCriticalSection(&lockObj);
-    for (int i = 0; i < MAXC; i++) {
-        if (active[i] == 1 && i != skip) {
-            sendto(s, msg, LEN, 0, (struct sockaddr *)&clientAddr[i], sizeof(clientAddr[i]));
-        }
+void broadcast(string message) {
+    lock_guard<mutex> lock(m);
+
+    for (int i = 0; i < clients.size(); i++) {
+        sendto(serverSocket, message.c_str(), message.length(), 0,
+               (sockaddr*)&clients[i].address, sizeof(clients[i].address));
     }
-    LeaveCriticalSection(&lockObj);
 }
 
-int findClient(struct sockaddr_in *a) {
-    for (int i = 0; i < MAXC; i++) {
-        if (active[i] == 1 && clientAddr[i].sin_addr.s_addr == a->sin_addr.s_addr && clientAddr[i].sin_port == a->sin_port) {
-            return i;
-        }
-    }
-    return -1;
-}
+void receiveMessages() {
+    char buffer[1024];
 
-DWORD WINAPI receiveLoop(LPVOID param) {
-    char pkt[LEN];
-    char out[LEN];
-    struct sockaddr_in from;
-    int fromLen;
+    while (running) {
+        sockaddr_in clientAddress;
+        int addressLength = sizeof(clientAddress);
 
-    while (1) {
-        memset(pkt, 0, LEN);
-        fromLen = sizeof(from);
-        int r = recvfrom(s, pkt, LEN, 0, (struct sockaddr *)&from, &fromLen);
-        if (r <= 0) {
+        int bytes = recvfrom(serverSocket, buffer, sizeof(buffer), 0,
+                             (sockaddr*)&clientAddress, &addressLength);
+
+        if (bytes <= 0) {
+            if (!running) {
+                break;
+            }
             continue;
         }
-        pkt[LEN - 1] = '\0';
 
-        if (pkt[0] == 'J') {
-            if (findClient(&from) != -1) {
-                continue;
-            }
+        string message(buffer, bytes);
 
-            int slot = -1;
-            EnterCriticalSection(&lockObj);
-            for (int i = 0; i < MAXC; i++) {
-                if (active[i] == 0) {
-                    slot = i;
-                    clientAddr[i] = from;
-                    strncpy(clientName[i], pkt + 1, 20);
-                    clientName[i][20] = '\0';
-                    active[i] = 1;
-                    break;
+        if (message.substr(0, 5) == "JOIN|") {
+            string name = message.substr(5);
+
+            {
+                lock_guard<mutex> lock(m);
+                bool found = false;
+
+                for (int i = 0; i < clients.size(); i++) {
+                    if (sameClient(clients[i].address, clientAddress)) {
+                        found = true;
+                        break;
+                    }
+                }
+
+                if (!found) {
+                    clients.push_back({clientAddress, name});
                 }
             }
-            LeaveCriticalSection(&lockObj);
 
-            if (slot == -1) {
-                memset(out, 0, LEN);
-                strcpy(out, "Chat is full. Try later.");
-                sendto(s, out, LEN, 0, (struct sockaddr *)&from, fromLen);
-            } else {
-                memset(out, 0, LEN);
-                sprintf(out, "%s joined the chat", clientName[slot]);
-                printf("%s\n", out);
-                broadcast(out, slot);
-            }
-        } else if (pkt[0] == 'M') {
-            int idx = findClient(&from);
-            if (idx == -1) {
-                memset(out, 0, LEN);
-                strcpy(out, "You are not in the chat. Restart the client.");
-                sendto(s, out, LEN, 0, (struct sockaddr *)&from, fromLen);
-            } else {
-                memset(out, 0, LEN);
-                sprintf(out, "%s: %s", clientName[idx], pkt + 1);
-                printf("%s\n", out);
-                broadcast(out, idx);
-            }
-        } else if (pkt[0] == 'L') {
-            int idx = findClient(&from);
-            if (idx != -1) {
-                memset(out, 0, LEN);
-                sprintf(out, "%s left the chat", clientName[idx]);
-                printf("%s\n", out);
+            cout << name << " joined the chat." << endl;
+            broadcast(name + " joined the chat.");
+        }
+        else if (message.substr(0, 4) == "MSG|") {
+            string chatMessage = message.substr(4);
+            cout << chatMessage << endl;
+            broadcast(chatMessage);
+        }
+        else if (message.substr(0, 5) == "EXIT|") {
+            string name = message.substr(5);
 
-                EnterCriticalSection(&lockObj);
-                active[idx] = 0;
-                LeaveCriticalSection(&lockObj);
+            {
+                lock_guard<mutex> lock(m);
 
-                broadcast(out, -1);
+                for (int i = 0; i < clients.size(); i++) {
+                    if (sameClient(clients[i].address, clientAddress)) {
+                        clients.erase(clients.begin() + i);
+                        break;
+                    }
+                }
             }
+
+            cout << name << " left the chat." << endl;
+            broadcast(name + " left the chat.");
         }
     }
-    return 0;
 }
 
 int main() {
     WSADATA wsa;
     WSAStartup(MAKEWORD(2, 2), &wsa);
-    InitializeCriticalSection(&lockObj);
 
-    for (int i = 0; i < MAXC; i++) {
-        active[i] = 0;
+    serverSocket = socket(AF_INET, SOCK_DGRAM, 0);
+
+    sockaddr_in server;
+    server.sin_family = AF_INET;
+    server.sin_port = htons(8080);
+    server.sin_addr.s_addr = INADDR_ANY;
+
+    if (bind(serverSocket, (sockaddr*)&server, sizeof(server)) == SOCKET_ERROR) {
+        cout << "Bind failed." << endl;
+        closesocket(serverSocket);
+        WSACleanup();
+        return 0;
     }
 
-    s = socket(AF_INET, SOCK_DGRAM, 0);
-    struct sockaddr_in addr;
-    memset(&addr, 0, sizeof(addr));
-    addr.sin_family = AF_INET;
-    addr.sin_port = htons(5000);
-    addr.sin_addr.s_addr = INADDR_ANY;
+    DWORD timeout = 500;
+    setsockopt(serverSocket, SOL_SOCKET, SO_RCVTIMEO,
+               (char*)&timeout, sizeof(timeout));
 
-    bind(s, (struct sockaddr *)&addr, sizeof(addr));
-    printf("UDP chat server running on port 5000.\n");
-    printf("Type a message and press Enter to send it to all clients. Press Ctrl+C to stop.\n\n");
+    cout << "UDP Chat Server Started..." << endl;
+    cout << "Waiting for clients..." << endl;
+    cout << "Type /quit to stop the server." << endl;
 
-    CloseHandle(CreateThread(NULL, 0, receiveLoop, NULL, 0, NULL));
+    thread receiver(receiveMessages);
 
-    char text[80];
-    char out[LEN];
-    while (fgets(text, 80, stdin) != NULL) {
-        removeNewline(text);
-        if (strlen(text) == 0) {
-            continue;
+    string message;
+
+    while (running) {
+        getline(cin, message);
+
+        if (message == "/quit") {
+            running = false;
+            break;
         }
-        memset(out, 0, LEN);
-        sprintf(out, "Server: %s", text);
-        broadcast(out, -1);
+
+        if (!message.empty()) {
+            broadcast("SERVER: " + message);
+        }
     }
 
-    closesocket(s);
+    running = false;
+    closesocket(serverSocket);
+    receiver.join();
     WSACleanup();
+
     return 0;
 }
