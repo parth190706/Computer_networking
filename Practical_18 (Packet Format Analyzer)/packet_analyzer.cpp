@@ -1,212 +1,242 @@
-#include <stdio.h>
-#include <string.h>
 
-unsigned int be16(unsigned char *p) {
-    return (p[0] << 8) | p[1];
+#include <iostream>
+#include <vector>
+#include <string>
+#include <iomanip>
+#include <cctype>
+using namespace std;
+
+int read16(vector<unsigned char>& data, int pos) {
+    return (data[pos] << 8) | data[pos + 1];
 }
 
-unsigned long be32(unsigned char *p) {
-    return ((unsigned long)p[0] << 24) | ((unsigned long)p[1] << 16) | ((unsigned long)p[2] << 8) | (unsigned long)p[3];
+unsigned int read32(vector<unsigned char>& data, int pos) {
+    return ((unsigned int)data[pos] << 24) |
+           ((unsigned int)data[pos + 1] << 16) |
+           ((unsigned int)data[pos + 2] << 8) |
+           data[pos + 3];
 }
 
-unsigned long le32(unsigned char *p) {
-    return (unsigned long)p[0] | ((unsigned long)p[1] << 8) | ((unsigned long)p[2] << 16) | ((unsigned long)p[3] << 24);
+string getIP(vector<unsigned char>& data, int pos) {
+    return to_string(data[pos]) + "." +
+           to_string(data[pos + 1]) + "." +
+           to_string(data[pos + 2]) + "." +
+           to_string(data[pos + 3]);
 }
 
-void showTCP(unsigned char *t, int l4Len) {
-    int hdrLen = (t[12] >> 4) * 4;
-    char flags[60];
-    strcpy(flags, "");
-    if (t[13] & 0x20) strcat(flags, "URG ");
-    if (t[13] & 0x10) strcat(flags, "ACK ");
-    if (t[13] & 0x08) strcat(flags, "PSH ");
-    if (t[13] & 0x04) strcat(flags, "RST ");
-    if (t[13] & 0x02) strcat(flags, "SYN ");
-    if (t[13] & 0x01) strcat(flags, "FIN ");
-    if (strlen(flags) == 0) strcpy(flags, "none");
-
-    printf("TCP HEADER\n");
-    printf("  Source Port          : %u\n", be16(t));
-    printf("  Destination Port     : %u\n", be16(t + 2));
-    printf("  Sequence Number      : %lu\n", be32(t + 4));
-    printf("  Acknowledgement No.  : %lu\n", be32(t + 8));
-    printf("  Header Length        : %d bytes\n", hdrLen);
-    printf("  Flags                : %s\n", flags);
-    printf("  Window Size          : %u\n", be16(t + 14));
-    printf("  Checksum             : 0x%04X\n", be16(t + 16));
-    printf("  Urgent Pointer       : %u\n", be16(t + 18));
-    printf("  Data (payload) Length: %d bytes\n", l4Len - hdrLen);
-}
-
-void showUDP(unsigned char *u) {
-    printf("UDP HEADER\n");
-    printf("  Source Port          : %u\n", be16(u));
-    printf("  Destination Port     : %u\n", be16(u + 2));
-    printf("  Length               : %u bytes (header 8 + data %u)\n", be16(u + 4), be16(u + 4) - 8);
-    printf("  Checksum             : 0x%04X\n", be16(u + 6));
+void printMAC(vector<unsigned char>& data, int pos) {
+    for (int i = 0; i < 6; i++) {
+        if (i > 0) cout << ":";
+        cout << uppercase << hex << setw(2) << setfill('0')
+             << (int)data[pos + i];
+    }
+    cout << dec << nouppercase;
 }
 
 int main() {
-    char fname[200];
-    int limit;
-    printf("Enter capture file name (example capture.pcap): ");
-    scanf("%s", fname);
-    printf("How many packets to analyze (0 for all): ");
-    scanf("%d", &limit);
+    string input;
+    string hexData;
 
-    FILE *fp = fopen(fname, "rb");
-    if (fp == NULL) {
-        printf("File not found.\n");
-        return 1;
-    }
+    cout << "Enter Wireshark Hex Stream:" << endl;
+    getline(cin, input);
 
-    unsigned char gh[24];
-    if (fread(gh, 1, 24, fp) != 24) {
-        printf("File is too small to be a capture file.\n");
-        return 1;
-    }
-
-    unsigned long magic = le32(gh);
-    if (magic == 0x0A0D0D0A) {
-        printf("This is a pcapng file. In Wireshark use File > Save As and choose type pcap.\n");
-        return 1;
-    }
-    if (magic != 0xA1B2C3D4 && magic != 0xA1B23C4D) {
-        printf("This is not a pcap file.\n");
-        return 1;
-    }
-
-    unsigned long link = le32(gh + 20);
-    if (link != 1) {
-        printf("This capture is not Ethernet (link type %lu). Capture on the Ethernet or Wi-Fi adapter, not loopback.\n", link);
-        return 1;
-    }
-
-    unsigned char ph[16];
-    static unsigned char pkt[70000];
-    int total = 0, ipv4 = 0, arp = 0, ipv6 = 0, otherEth = 0;
-    int tcp = 0, udp = 0, icmp = 0, otherIp = 0;
-
-    while ((limit == 0 || total < limit) && fread(ph, 1, 16, fp) == 16) {
-        unsigned long caplen = le32(ph + 8);
-        total++;
-
-        if (caplen > 70000) {
-            printf("\nPacket %d is too big, skipped.\n", total);
-            fseek(fp, caplen, SEEK_CUR);
-            continue;
-        }
-        if (fread(pkt, 1, caplen, fp) != caplen) {
-            break;
-        }
-
-        printf("\n==================== Packet %d (%lu bytes captured) ====================\n", total, caplen);
-
-        if (caplen < 14) {
-            printf("Packet too short for an Ethernet header.\n");
-            continue;
-        }
-
-        unsigned int type = be16(pkt + 12);
-        printf("ETHERNET HEADER\n");
-        printf("  Destination MAC      : %02X:%02X:%02X:%02X:%02X:%02X\n", pkt[0], pkt[1], pkt[2], pkt[3], pkt[4], pkt[5]);
-        printf("  Source MAC           : %02X:%02X:%02X:%02X:%02X:%02X\n", pkt[6], pkt[7], pkt[8], pkt[9], pkt[10], pkt[11]);
-        printf("  Type                 : 0x%04X ", type);
-
-        if (type == 0x0800) {
-            printf("(IPv4)\n");
-            ipv4++;
-        } else if (type == 0x0806) {
-            printf("(ARP)\n");
-            arp++;
-            printf("ARP packet. Not analysed further.\n");
-            continue;
-        } else if (type == 0x86DD) {
-            printf("(IPv6)\n");
-            ipv6++;
-            printf("IPv6 packet. Not analysed further.\n");
-            continue;
-        } else {
-            printf("(Other)\n");
-            otherEth++;
-            continue;
-        }
-
-        if (caplen < 34) {
-            printf("Packet too short for an IP header.\n");
-            continue;
-        }
-
-        unsigned char *ip = pkt + 14;
-        int ihl = (ip[0] & 0x0F) * 4;
-        int totalLen = be16(ip + 2);
-        int proto = ip[9];
-        int flagBits = ip[6] >> 5;
-
-        if (ihl < 20) {
-            printf("Bad IP header length.\n");
-            continue;
-        }
-
-        printf("IP HEADER\n");
-        printf("  Version              : %d\n", ip[0] >> 4);
-        printf("  Header Length        : %d bytes\n", ihl);
-        printf("  Type of Service      : 0x%02X\n", ip[1]);
-        printf("  Total Length         : %d bytes\n", totalLen);
-        printf("  Identification       : %u\n", be16(ip + 4));
-        printf("  Flags                : %s%s\n", (flagBits & 0x2) ? "Dont Fragment " : "", (flagBits & 0x1) ? "More Fragments" : "");
-        printf("  Fragment Offset      : %u\n", be16(ip + 6) & 0x1FFF);
-        printf("  Time To Live         : %d\n", ip[8]);
-        printf("  Protocol             : %d ", proto);
-        if (proto == 6) printf("(TCP)\n");
-        else if (proto == 17) printf("(UDP)\n");
-        else if (proto == 1) printf("(ICMP)\n");
-        else printf("(Other)\n");
-        printf("  Header Checksum      : 0x%04X\n", be16(ip + 10));
-        printf("  Source IP            : %d.%d.%d.%d\n", ip[12], ip[13], ip[14], ip[15]);
-        printf("  Destination IP       : %d.%d.%d.%d\n", ip[16], ip[17], ip[18], ip[19]);
-
-        unsigned char *l4 = ip + ihl;
-        int l4Len = totalLen - ihl;
-        int avail = (int)caplen - 14 - ihl;
-
-        if (proto == 6) {
-            tcp++;
-            if (avail < 20) {
-                printf("Packet too short for a TCP header.\n");
-            } else {
-                showTCP(l4, l4Len);
-            }
-        } else if (proto == 17) {
-            udp++;
-            if (avail < 8) {
-                printf("Packet too short for a UDP header.\n");
-            } else {
-                showUDP(l4);
-            }
-        } else if (proto == 1) {
-            icmp++;
-            if (avail >= 2) {
-                printf("ICMP HEADER\n");
-                printf("  Type                 : %d\n", l4[0]);
-                printf("  Code                 : %d\n", l4[1]);
-            }
-        } else {
-            otherIp++;
+    for (int i = 0; i < input.length(); i++) {
+        if (isxdigit((unsigned char)input[i])) {
+            hexData += input[i];
         }
     }
 
-    printf("\n==================== SUMMARY ====================\n");
-    printf("Total packets analyzed : %d\n", total);
-    printf("IPv4 packets           : %d\n", ipv4);
-    printf("  TCP                  : %d\n", tcp);
-    printf("  UDP                  : %d\n", udp);
-    printf("  ICMP                 : %d\n", icmp);
-    printf("  Other IP protocols   : %d\n", otherIp);
-    printf("ARP packets            : %d\n", arp);
-    printf("IPv6 packets           : %d\n", ipv6);
-    printf("Other Ethernet types   : %d\n", otherEth);
+    if (hexData.empty() || hexData.length() % 2 != 0) {
+        cout << "Invalid hexadecimal data." << endl;
+        return 0;
+    }
 
-    fclose(fp);
+    vector<unsigned char> data;
+
+    for (int i = 0; i < hexData.length(); i += 2) {
+        unsigned int value = stoi(hexData.substr(i, 2), nullptr, 16);
+        data.push_back(value);
+    }
+
+    if (data.size() < 14) {
+        cout << "Incomplete Ethernet header." << endl;
+        return 0;
+    }
+
+    cout << "\n===== ETHERNET HEADER =====" << endl;
+
+    cout << "Destination MAC: ";
+    printMAC(data, 0);
+
+    cout << "\nSource MAC: ";
+    printMAC(data, 6);
+
+    int etherType = read16(data, 12);
+    int ipStart = 14;
+
+    while (etherType == 0x8100 || etherType == 0x88A8 ||
+           etherType == 0x9100) {
+
+        if (data.size() < ipStart + 4) {
+            cout << "\nIncomplete VLAN header." << endl;
+            return 0;
+        }
+
+        cout << "\nVLAN Tag Found";
+        etherType = read16(data, ipStart + 2);
+        ipStart += 4;
+    }
+
+    cout << "\nEtherType: 0x" << uppercase << hex
+         << etherType << dec << nouppercase << endl;
+
+    if (etherType == 0x0806) {
+        cout << "Protocol: ARP" << endl;
+        return 0;
+    }
+
+    if (etherType == 0x86DD) {
+        cout << "Protocol: IPv6 (not supported)." << endl;
+        return 0;
+    }
+
+    if (etherType != 0x0800) {
+        cout << "Unsupported Ethernet protocol." << endl;
+        return 0;
+    }
+
+    if (data.size() < ipStart + 20) {
+        cout << "Incomplete IPv4 header." << endl;
+        return 0;
+    }
+
+    cout << "\n===== IP HEADER =====" << endl;
+
+    int version = data[ipStart] >> 4;
+    int ipHeaderLength = (data[ipStart] & 15) * 4;
+
+    if (version != 4 || ipHeaderLength < 20) {
+        cout << "Invalid IPv4 header." << endl;
+        return 0;
+    }
+
+    if (data.size() < ipStart + ipHeaderLength) {
+        cout << "Incomplete IPv4 options/header." << endl;
+        return 0;
+    }
+
+    int totalLength = read16(data, ipStart + 2);
+
+    if (totalLength < ipHeaderLength) {
+        cout << "Invalid IP total length." << endl;
+        return 0;
+    }
+
+    cout << "IP Version: " << version << endl;
+    cout << "IP Header Length: " << ipHeaderLength << " bytes" << endl;
+    cout << "Total Length: " << totalLength << " bytes" << endl;
+    cout << "Identification: " << read16(data, ipStart + 4) << endl;
+    cout << "TTL: " << (int)data[ipStart + 8] << endl;
+    cout << "Header Checksum: 0x" << uppercase << hex
+         << read16(data, ipStart + 10) << dec << nouppercase << endl;
+    cout << "Source IP: " << getIP(data, ipStart + 12) << endl;
+    cout << "Destination IP: " << getIP(data, ipStart + 16) << endl;
+
+    int protocol = data[ipStart + 9];
+
+    if (protocol == 6) {
+        cout << "Protocol: TCP" << endl;
+    }
+    else if (protocol == 17) {
+        cout << "Protocol: UDP" << endl;
+    }
+    else {
+        cout << "Protocol Number: " << protocol << endl;
+        cout << "TCP/UDP analysis not supported." << endl;
+        return 0;
+    }
+
+    int fragmentInfo = read16(data, ipStart + 6);
+    int fragmentOffset = fragmentInfo & 0x1FFF;
+    bool moreFragments = (fragmentInfo & 0x2000) != 0;
+
+    if (fragmentOffset != 0 || moreFragments) {
+        cout << "Fragmented IPv4 packet. Transport analysis skipped." << endl;
+        return 0;
+    }
+
+    int transportStart = ipStart + ipHeaderLength;
+    int ipEnd = ipStart + totalLength;
+
+    if (ipEnd > data.size()) {
+        cout << "Warning: Captured packet is shorter than IP total length." << endl;
+        ipEnd = data.size();
+    }
+
+    if (protocol == 6) {
+        cout << "\n===== TCP HEADER =====" << endl;
+
+        if (ipEnd < transportStart + 20) {
+            cout << "Incomplete TCP header." << endl;
+            return 0;
+        }
+
+        int tcpHeaderLength = (data[transportStart + 12] >> 4) * 4;
+
+        if (tcpHeaderLength < 20 ||
+            ipStart + totalLength < transportStart + tcpHeaderLength) {
+            cout << "Invalid TCP header length." << endl;
+            return 0;
+        }
+
+        if (ipEnd < transportStart + tcpHeaderLength) {
+            cout << "Incomplete TCP header in captured data." << endl;
+            return 0;
+        }
+
+        cout << "Source Port: " << read16(data, transportStart) << endl;
+        cout << "Destination Port: " << read16(data, transportStart + 2) << endl;
+        cout << "Sequence Number: " << read32(data, transportStart + 4) << endl;
+        cout << "Acknowledgment Number: " << read32(data, transportStart + 8) << endl;
+        cout << "TCP Header Length: " << tcpHeaderLength << " bytes" << endl;
+        cout << "Window Size: " << read16(data, transportStart + 14) << endl;
+        cout << "Checksum: 0x" << uppercase << hex
+             << read16(data, transportStart + 16) << dec << nouppercase << endl;
+
+        int flags = data[transportStart + 13];
+
+        cout << "Flags: ";
+        if (flags & 0x02) cout << "SYN ";
+        if (flags & 0x10) cout << "ACK ";
+        if (flags & 0x01) cout << "FIN ";
+        if (flags & 0x08) cout << "PSH ";
+        if (flags & 0x04) cout << "RST ";
+        if (flags & 0x20) cout << "URG ";
+        cout << endl;
+    }
+
+    else if (protocol == 17) {
+        cout << "\n===== UDP HEADER =====" << endl;
+
+        if (ipEnd < transportStart + 8) {
+            cout << "Incomplete UDP header." << endl;
+            return 0;
+        }
+
+        int udpLength = read16(data, transportStart + 4);
+
+        if (udpLength < 8 ||
+            udpLength > totalLength - ipHeaderLength) {
+            cout << "Invalid UDP length." << endl;
+            return 0;
+        }
+
+        cout << "Source Port: " << read16(data, transportStart) << endl;
+        cout << "Destination Port: " << read16(data, transportStart + 2) << endl;
+        cout << "UDP Length: " << udpLength << " bytes" << endl;
+        cout << "Checksum: 0x" << uppercase << hex
+             << read16(data, transportStart + 6) << dec << nouppercase << endl;
+    }
+
     return 0;
 }
