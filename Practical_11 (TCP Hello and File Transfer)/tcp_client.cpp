@@ -1,126 +1,167 @@
-#include <winsock2.h>
-#include <stdio.h>
-#include <string.h>
 
-#define MSG 30
+#include<iostream>
+#include<string>
+#include<fstream>
+#include<cstdint>
+#include<winsock2.h>
+#include<ws2tcpip.h>
+using namespace std;
 
-int readExact(SOCKET s, char *buf, int len) {
-    int got = 0;
-    while (got < len) {
-        int r = recv(s, buf + got, len - got, 0);
-        if (r <= 0) {
-            return 0;
-        }
-        got = got + r;
+bool sendAll(SOCKET s,const char* data,int size)
+{
+    int total=0;
+    while(total<size)
+    {
+        int n=send(s,data+total,size-total,0);
+        if(n<=0)
+            return false;
+        total+=n;
     }
-    return 1;
+    return true;
 }
 
-int main() {
+bool recvAll(SOCKET s,char* data,int size)
+{
+    int total=0;
+    while(total<size)
+    {
+        int n=recv(s,data+total,size-total,0);
+        if(n<=0)
+            return false;
+        total+=n;
+    }
+    return true;
+}
+
+int main()
+{
     WSADATA wsa;
-    WSAStartup(MAKEWORD(2, 2), &wsa);
+    if(WSAStartup(MAKEWORD(2,2),&wsa)!=0)
+        return 1;
 
-    char ip[50];
-    printf("Enter server IP (127.0.0.1 for same PC): ");
-    scanf("%s", ip);
+    SOCKET client;
+    client=socket(AF_INET,SOCK_STREAM,0);
 
-    SOCKET s = socket(AF_INET, SOCK_STREAM, 0);
-    struct sockaddr_in addr;
-    memset(&addr, 0, sizeof(addr));
-    addr.sin_family = AF_INET;
-    addr.sin_port = htons(5000);
-    addr.sin_addr.s_addr = inet_addr(ip);
-
-    if (connect(s, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
-        printf("Connect failed. Start the server first.\n");
+    if(client==INVALID_SOCKET)
+    {
+        WSACleanup();
         return 1;
     }
-    printf("Connected to server.\n");
 
-    int choice;
-    char ch;
+    sockaddr_in addr{};
+    addr.sin_family=AF_INET;
+    addr.sin_port=htons(8080);
+    inet_pton(AF_INET,"127.0.0.1",&addr.sin_addr);
 
-    do {
-        printf("\n1. Say Hello\n2. File Transfer\n3. Exit\nEnter choice: ");
-        scanf("%d", &choice);
+    if(connect(client,(sockaddr*)&addr,sizeof(addr))==SOCKET_ERROR)
+    {
+        cout<<"Connection failed!"<<endl;
+        closesocket(client);
+        WSACleanup();
+        return 1;
+    }
 
-        switch (choice) {
-        case 1: {
-            ch = '1';
-            send(s, &ch, 1, 0);
+    string msg="Hello Server!";
 
-            char msg[MSG];
-            memset(msg, 0, MSG);
-            strcpy(msg, "Hello from client");
-            send(s, msg, MSG, 0);
-            printf("[Hello] Message sent to server: %s\n", msg);
+    if(!sendAll(client,msg.c_str(),msg.length()+1))
+    {
+        cout<<"Hello message sending failed!"<<endl;
+        closesocket(client);
+        WSACleanup();
+        return 1;
+    }
 
-            char reply[MSG + 1];
-            readExact(s, reply, MSG);
-            reply[MSG] = '\0';
-            printf("[Hello] Message from server: %s\n", reply);
-            break;
+    cout<<"Hello message sent!"<<endl;
+
+    char reply[14]={0};
+
+    if(!recvAll(client,reply,14))
+    {
+        cout<<"Reply reception failed!"<<endl;
+        closesocket(client);
+        WSACleanup();
+        return 1;
+    }
+
+    cout<<"Server says: "<<reply<<endl;
+
+    ifstream file("sample.txt",ios::binary);
+
+    if(!file)
+    {
+        char fileStatus=0;
+        sendAll(client,&fileStatus,1);
+        cout<<"File not found!"<<endl;
+        closesocket(client);
+        WSACleanup();
+        return 1;
+    }
+
+    file.seekg(0,ios::end);
+    streamoff length=file.tellg();
+
+    if(length<0)
+    {
+        char fileStatus=0;
+        sendAll(client,&fileStatus,1);
+        cout<<"Unable to calculate file size!"<<endl;
+        file.close();
+        closesocket(client);
+        WSACleanup();
+        return 1;
+    }
+
+    uint64_t fileSize=static_cast<uint64_t>(length);
+    file.seekg(0,ios::beg);
+
+    cout<<"File size: "<<fileSize<<" bytes"<<endl;
+
+    char fileStatus=1;
+
+    if(!sendAll(client,&fileStatus,1))
+    {
+        cout<<"File status sending failed!"<<endl;
+        file.close();
+        closesocket(client);
+        WSACleanup();
+        return 1;
+    }
+
+    unsigned char sizeData[8];
+
+    for(int i=0;i<8;i++)
+        sizeData[i]=(fileSize>>(56-i*8))&255;
+
+    if(!sendAll(client,(char*)sizeData,8))
+    {
+        cout<<"File size sending failed!"<<endl;
+        file.close();
+        closesocket(client);
+        WSACleanup();
+        return 1;
+    }
+
+    char buffer[1024];
+
+    while(file.read(buffer,sizeof(buffer)) || file.gcount()>0)
+    {
+        int amount=file.gcount();
+
+        if(!sendAll(client,buffer,amount))
+        {
+            cout<<"File sending failed!"<<endl;
+            file.close();
+            closesocket(client);
+            WSACleanup();
+            return 1;
         }
-        case 2: {
-            char path[200];
-            printf("Enter file name to send (example test.txt): ");
-            scanf("%s", path);
+    }
 
-            FILE *fp = fopen(path, "rb");
-            if (fp == NULL) {
-                printf("File not found.\n");
-                break;
-            }
+    cout<<"File sent successfully!"<<endl;
 
-            fseek(fp, 0, SEEK_END);
-            long size = ftell(fp);
-            fseek(fp, 0, SEEK_SET);
-
-            char *name = strrchr(path, '\\');
-            if (name == NULL) {
-                name = path;
-            } else {
-                name = name + 1;
-            }
-
-            char header[100];
-            char sizeStr[20];
-            memset(header, 0, 100);
-            memset(sizeStr, 0, 20);
-            strcpy(header, name);
-            sprintf(sizeStr, "%ld", size);
-
-            ch = '2';
-            send(s, &ch, 1, 0);
-            send(s, header, 100, 0);
-            send(s, sizeStr, 20, 0);
-
-            char buf[1024];
-            int r;
-            while ((r = fread(buf, 1, 1024, fp)) > 0) {
-                send(s, buf, r, 0);
-            }
-            fclose(fp);
-            printf("[File] Sent %s (%ld bytes)\n", name, size);
-
-            char reply[MSG + 1];
-            readExact(s, reply, MSG);
-            reply[MSG] = '\0';
-            printf("[File] Server says: %s\n", reply);
-            break;
-        }
-        case 3:
-            ch = '3';
-            send(s, &ch, 1, 0);
-            printf("Exiting.\n");
-            break;
-        default:
-            printf("Wrong choice. Enter 1, 2 or 3.\n");
-            break;
-        }
-    } while (choice != 3);
-
-    closesocket(s);
+    file.close();
+    closesocket(client);
     WSACleanup();
+
     return 0;
 }
