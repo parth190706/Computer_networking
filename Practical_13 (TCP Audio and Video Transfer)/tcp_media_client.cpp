@@ -1,117 +1,185 @@
-#include <winsock2.h>
-#include <stdio.h>
-#include <string.h>
 
-#define MSG 30
+#include<iostream>
+#include<string>
+#include<fstream>
+#include<cstdint>
+#include<winsock2.h>
+#include<ws2tcpip.h>
+using namespace std;
 
-int readExact(SOCKET s, char *buf, int len) {
-    int got = 0;
-    while (got < len) {
-        int r = recv(s, buf + got, len - got, 0);
-        if (r <= 0) {
-            return 0;
-        }
-        got = got + r;
+bool sendAll(SOCKET s,const char* data,int size)
+{
+    int total=0;
+    while(total<size)
+    {
+        int n=send(s,data+total,size-total,0);
+        if(n<=0)
+            return false;
+        total+=n;
     }
-    return 1;
+    return true;
 }
 
-void sendFile(SOCKET s, char code, const char *type) {
-    char path[200];
-    printf("Enter %s file name (example song.mp3): ", type);
-    scanf("%s", path);
-
-    FILE *fp = fopen(path, "rb");
-    if (fp == NULL) {
-        printf("File not found.\n");
-        return;
+bool recvAll(SOCKET s,char* data,int size)
+{
+    int total=0;
+    while(total<size)
+    {
+        int n=recv(s,data+total,size-total,0);
+        if(n<=0)
+            return false;
+        total+=n;
     }
-
-    fseek(fp, 0, SEEK_END);
-    long size = ftell(fp);
-    fseek(fp, 0, SEEK_SET);
-
-    char *name = strrchr(path, '\\');
-    if (name == NULL) {
-        name = path;
-    } else {
-        name = name + 1;
-    }
-
-    char header[100];
-    char sizeStr[20];
-    memset(header, 0, 100);
-    memset(sizeStr, 0, 20);
-    strcpy(header, name);
-    sprintf(sizeStr, "%ld", size);
-
-    send(s, &code, 1, 0);
-    send(s, header, 100, 0);
-    send(s, sizeStr, 20, 0);
-
-    char buf[4096];
-    long sent = 0;
-    int r;
-    while ((r = fread(buf, 1, 4096, fp)) > 0) {
-        send(s, buf, r, 0);
-        sent = sent + r;
-    }
-    fclose(fp);
-    printf("[%s] Sent %s (%ld bytes)\n", type, name, sent);
-
-    char reply[MSG + 1];
-    readExact(s, reply, MSG);
-    reply[MSG] = '\0';
-    printf("[%s] Server says: %s\n", type, reply);
+    return true;
 }
 
-int main() {
+int main()
+{
     WSADATA wsa;
-    WSAStartup(MAKEWORD(2, 2), &wsa);
+    if(WSAStartup(MAKEWORD(2,2),&wsa)!=0)
+        return 1;
 
-    char ip[50];
-    printf("Enter server IP (127.0.0.1 for same PC): ");
-    scanf("%s", ip);
+    SOCKET client;
+    client=socket(AF_INET,SOCK_STREAM,0);
 
-    SOCKET s = socket(AF_INET, SOCK_STREAM, 0);
-    struct sockaddr_in addr;
-    memset(&addr, 0, sizeof(addr));
-    addr.sin_family = AF_INET;
-    addr.sin_port = htons(5000);
-    addr.sin_addr.s_addr = inet_addr(ip);
-
-    if (connect(s, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
-        printf("Connect failed. Start the server first.\n");
+    if(client==INVALID_SOCKET)
+    {
+        WSACleanup();
         return 1;
     }
-    printf("Connected to server.\n");
+
+    sockaddr_in addr{};
+    addr.sin_family=AF_INET;
+    addr.sin_port=htons(8080);
+    inet_pton(AF_INET,"127.0.0.1",&addr.sin_addr);
+
+    if(connect(client,(sockaddr*)&addr,sizeof(addr))==SOCKET_ERROR)
+    {
+        cout<<"Connection failed!"<<endl;
+        closesocket(client);
+        WSACleanup();
+        return 1;
+    }
 
     int choice;
-    char ch;
+    char type;
+    string fileName;
 
-    do {
-        printf("\n1. Send Audio File\n2. Send Video File\n3. Exit\nEnter choice: ");
-        scanf("%d", &choice);
+    cout<<"1. Audio File Transfer"<<endl;
+    cout<<"2. Video File Transfer"<<endl;
+    cout<<"Enter choice: ";
+    cin>>choice;
 
-        switch (choice) {
-        case 1:
-            sendFile(s, '1', "audio");
-            break;
-        case 2:
-            sendFile(s, '2', "video");
-            break;
-        case 3:
-            ch = '3';
-            send(s, &ch, 1, 0);
-            printf("Exiting.\n");
-            break;
-        default:
-            printf("Wrong choice. Enter 1, 2 or 3.\n");
-            break;
+    if(choice==1)
+    {
+        type=1;
+        fileName="sample.mp3";
+    }
+    else if(choice==2)
+    {
+        type=2;
+        fileName="sample.mp4";
+    }
+    else
+    {
+        cout<<"Invalid choice!"<<endl;
+        closesocket(client);
+        WSACleanup();
+        return 1;
+    }
+
+    ifstream file(fileName,ios::binary);
+
+    if(!file)
+    {
+        char status=0;
+        sendAll(client,&status,1);
+        cout<<"File not found!"<<endl;
+        closesocket(client);
+        WSACleanup();
+        return 1;
+    }
+
+    file.seekg(0,ios::end);
+    streamoff length=file.tellg();
+
+    if(length<0)
+    {
+        char status=0;
+        sendAll(client,&status,1);
+        cout<<"Unable to calculate file size!"<<endl;
+        file.close();
+        closesocket(client);
+        WSACleanup();
+        return 1;
+    }
+
+    uint64_t fileSize=static_cast<uint64_t>(length);
+    file.seekg(0,ios::beg);
+
+    cout<<"File size: "<<fileSize<<" bytes"<<endl;
+
+    char status=1;
+
+    if(!sendAll(client,&status,1) ||
+       !sendAll(client,&type,1))
+    {
+        cout<<"File information sending failed!"<<endl;
+        file.close();
+        closesocket(client);
+        WSACleanup();
+        return 1;
+    }
+
+    unsigned char sizeData[8];
+
+    for(int i=0;i<8;i++)
+        sizeData[i]=(fileSize>>(56-i*8))&255;
+
+    if(!sendAll(client,(char*)sizeData,8))
+    {
+        cout<<"File size sending failed!"<<endl;
+        file.close();
+        closesocket(client);
+        WSACleanup();
+        return 1;
+    }
+
+    char buffer[1024];
+
+    while(file.read(buffer,sizeof(buffer)) || file.gcount()>0)
+    {
+        int amount=file.gcount();
+
+        if(!sendAll(client,buffer,amount))
+        {
+            cout<<"File sending failed!"<<endl;
+            file.close();
+            closesocket(client);
+            WSACleanup();
+            return 1;
         }
-    } while (choice != 3);
+    }
 
-    closesocket(s);
+    file.close();
+
+    char result;
+
+    if(!recvAll(client,&result,1))
+    {
+        cout<<"Server response reception failed!"<<endl;
+        closesocket(client);
+        WSACleanup();
+        return 1;
+    }
+
+    if(result==1)
+        cout<<"File sent successfully!"<<endl;
+    else
+        cout<<"Server could not save the file!"<<endl;
+
+    closesocket(client);
     WSACleanup();
+
     return 0;
 }

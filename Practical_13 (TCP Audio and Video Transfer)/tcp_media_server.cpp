@@ -1,109 +1,195 @@
-#include <winsock2.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
 
-#define MSG 30
+#include<iostream>
+#include<fstream>
+#include<cstdint>
+#include<winsock2.h>
+#include<ws2tcpip.h>
+using namespace std;
 
-int readExact(SOCKET s, char *buf, int len) {
-    int got = 0;
-    while (got < len) {
-        int r = recv(s, buf + got, len - got, 0);
-        if (r <= 0) {
-            return 0;
-        }
-        got = got + r;
+bool sendAll(SOCKET s,const char* data,int size)
+{
+    int total=0;
+    while(total<size)
+    {
+        int n=send(s,data+total,size-total,0);
+        if(n<=0)
+            return false;
+        total+=n;
     }
-    return 1;
+    return true;
 }
 
-int receiveFile(SOCKET c, const char *type) {
-    char name[100];
-    char sizeStr[20];
-    readExact(c, name, 100);
-    readExact(c, sizeStr, 20);
-    name[99] = '\0';
-    sizeStr[19] = '\0';
-    long size = atol(sizeStr);
-    printf("[%s] Receiving %s (%ld bytes)\n", type, name, size);
-
-    char saveName[200];
-    sprintf(saveName, "received_%s_%s", type, name);
-    FILE *fp = fopen(saveName, "wb");
-    if (fp == NULL) {
-        printf("[%s] Could not create file.\n", type);
-        return 0;
+bool recvAll(SOCKET s,char* data,int size)
+{
+    int total=0;
+    while(total<size)
+    {
+        int n=recv(s,data+total,size-total,0);
+        if(n<=0)
+            return false;
+        total+=n;
     }
-
-    char buf[4096];
-    long remaining = size;
-    while (remaining > 0) {
-        int want = 4096;
-        if (remaining < 4096) {
-            want = (int)remaining;
-        }
-        int r = recv(c, buf, want, 0);
-        if (r <= 0) {
-            break;
-        }
-        fwrite(buf, 1, r, fp);
-        remaining = remaining - r;
-    }
-    fclose(fp);
-    printf("[%s] Saved as %s (%ld bytes received)\n\n", type, saveName, size - remaining);
-
-    char reply[MSG];
-    memset(reply, 0, MSG);
-    strcpy(reply, "File received successfully");
-    send(c, reply, MSG, 0);
-    return 1;
+    return true;
 }
 
-int main() {
+int main()
+{
     WSADATA wsa;
-    WSAStartup(MAKEWORD(2, 2), &wsa);
+    if(WSAStartup(MAKEWORD(2,2),&wsa)!=0)
+        return 1;
 
-    SOCKET s = socket(AF_INET, SOCK_STREAM, 0);
-    struct sockaddr_in addr;
-    memset(&addr, 0, sizeof(addr));
-    addr.sin_family = AF_INET;
-    addr.sin_port = htons(5000);
-    addr.sin_addr.s_addr = INADDR_ANY;
+    SOCKET server,client;
+    server=socket(AF_INET,SOCK_STREAM,0);
 
-    bind(s, (struct sockaddr *)&addr, sizeof(addr));
-    listen(s, 1);
-    printf("Media server waiting on port 5000...\n");
-
-    SOCKET c = accept(s, NULL, NULL);
-    printf("Client connected.\n\n");
-
-    char choice;
-    int running = 1;
-
-    while (running && readExact(c, &choice, 1)) {
-        switch (choice) {
-        case '1':
-            if (receiveFile(c, "audio") == 0) {
-                running = 0;
-            }
-            break;
-        case '2':
-            if (receiveFile(c, "video") == 0) {
-                running = 0;
-            }
-            break;
-        case '3':
-            printf("Client chose Exit. Closing server.\n");
-            running = 0;
-            break;
-        default:
-            printf("Unknown choice received.\n");
-            break;
-        }
+    if(server==INVALID_SOCKET)
+    {
+        WSACleanup();
+        return 1;
     }
 
-    closesocket(c);
-    closesocket(s);
+    sockaddr_in addr{};
+    addr.sin_family=AF_INET;
+    addr.sin_port=htons(8080);
+    addr.sin_addr.s_addr=INADDR_ANY;
+
+    if(bind(server,(sockaddr*)&addr,sizeof(addr))==SOCKET_ERROR)
+    {
+        closesocket(server);
+        WSACleanup();
+        return 1;
+    }
+
+    if(listen(server,1)==SOCKET_ERROR)
+    {
+        closesocket(server);
+        WSACleanup();
+        return 1;
+    }
+
+    cout<<"Waiting for client..."<<endl;
+
+    client=accept(server,NULL,NULL);
+
+    if(client==INVALID_SOCKET)
+    {
+        closesocket(server);
+        WSACleanup();
+        return 1;
+    }
+
+    char status,type;
+
+    if(!recvAll(client,&status,1))
+    {
+        cout<<"Status reception failed!"<<endl;
+        closesocket(client);
+        closesocket(server);
+        WSACleanup();
+        return 1;
+    }
+
+    if(status!=1)
+    {
+        cout<<"Client could not open the file!"<<endl;
+        closesocket(client);
+        closesocket(server);
+        WSACleanup();
+        return 1;
+    }
+
+    if(!recvAll(client,&type,1))
+    {
+        cout<<"File type reception failed!"<<endl;
+        closesocket(client);
+        closesocket(server);
+        WSACleanup();
+        return 1;
+    }
+
+    unsigned char sizeData[8];
+
+    if(!recvAll(client,(char*)sizeData,8))
+    {
+        cout<<"File size reception failed!"<<endl;
+        closesocket(client);
+        closesocket(server);
+        WSACleanup();
+        return 1;
+    }
+
+    uint64_t fileSize=0;
+
+    for(int i=0;i<8;i++)
+        fileSize=(fileSize<<8)|sizeData[i];
+
+    string fileName;
+
+    if(type==1)
+        fileName="received_audio.mp3";
+    else if(type==2)
+        fileName="received_video.mp4";
+    else
+    {
+        cout<<"Invalid file type!"<<endl;
+        closesocket(client);
+        closesocket(server);
+        WSACleanup();
+        return 1;
+    }
+
+    cout<<"Receiving "<<fileName<<"..."<<endl;
+    cout<<"File size: "<<fileSize<<" bytes"<<endl;
+
+    ofstream file(fileName,ios::binary);
+
+    if(!file)
+    {
+        char result=0;
+        sendAll(client,&result,1);
+        cout<<"File creation failed!"<<endl;
+        closesocket(client);
+        closesocket(server);
+        WSACleanup();
+        return 1;
+    }
+
+    char buffer[1024];
+    bool success=true;
+
+    while(fileSize>0)
+    {
+        int amount=fileSize>1024?1024:(int)fileSize;
+
+        if(!recvAll(client,buffer,amount))
+        {
+            success=false;
+            break;
+        }
+
+        file.write(buffer,amount);
+
+        if(!file)
+        {
+            success=false;
+            break;
+        }
+
+        fileSize-=amount;
+    }
+
+    file.close();
+
+    char result=success?1:0;
+    sendAll(client,&result,1);
+
+    if(success)
+        cout<<"File received successfully!"<<endl;
+    else
+        cout<<"File reception failed!"<<endl;
+
+    closesocket(client);
+    closesocket(server);
     WSACleanup();
+
     return 0;
 }
